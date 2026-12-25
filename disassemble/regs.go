@@ -1,5 +1,7 @@
 package disassemble
 
+import "strconv"
+
 type Register uint32
 
 const (
@@ -1324,6 +1326,7 @@ const (
 	REG_PF29
 	REG_PF30
 	REG_PF31
+	REG_ZT0
 	REG_END
 )
 
@@ -1488,33 +1491,43 @@ var regString = []string{
 	"pldl1keep", "pldl1strm", "pldl2keep", "pldl2strm", "pldl3keep", "pldl3strm", "#0x6", "#0x7",
 	"plil1keep", "plil1strm", "plil2keep", "plil2strm", "plil3keep", "plil3strm", "#0xe", "#0xf",
 	"pstl1keep", "pstl1strm", "pstl2keep", "pstl2strm", "pstl3keep", "pstl3strm", "#0x16", "#0x17",
-	"#0x18", "#0x19", "#0x1a", "#0x1b", "#0x1c", "#0x1d", "#0x1e", "#0x1f", "END",
+	"#0x18", "#0x19", "#0x1a", "#0x1b", "#0x1c", "#0x1d", "#0x1e", "#0x1f", "zt0", "END",
 }
 
 func (r Register) String() string {
+	if uint64(r) >= uint64(len(regString)) {
+		return "Register(" + strconv.FormatUint(uint64(r), 10) + ")"
+	}
 	return regString[r]
 }
 
+// registerSizes gives the size in bytes of each range of registers, most
+// commonly used first. It must match get_register_size in regs.c.
+var registerSizes = []struct {
+	first, last Register
+	size        int
+}{
+	{REG_X0, REG_SP, 8},
+	{REG_D0, REG_D31, 8},
+	{REG_W0, REG_WSP, 4},
+	{REG_S0, REG_S31, 4},
+	{REG_B0, REG_B31, 1},
+	{REG_H0, REG_H31, 2},
+	{REG_Q0, REG_Q31, 16},
+	{REG_V0, REG_V31, 16},
+	{REG_V0_B0, REG_V31_B15, 1},
+	{REG_V0_H0, REG_V31_H7, 2},
+	{REG_V0_S0, REG_V31_S3, 4},
+	{REG_V0_D0, REG_V31_D1, 8},
+	{REG_ZT0, REG_ZT0, 64},
+}
+
+// Size returns the register size in bytes, or 0 if the size is not fixed.
 func (r Register) Size() int {
-	//Comparison done in order of likelyhood to occur
-	if (r >= REG_X0 && r <= REG_SP) || (r >= REG_D0 && r <= REG_D31) {
-		return 8
-	} else if (r >= REG_W0 && r <= REG_WSP) || (r >= REG_S0 && r <= REG_S31) {
-		return 4
-	} else if r >= REG_B0 && r <= REG_B31 {
-		return 1
-	} else if r >= REG_H0 && r <= REG_H31 {
-		return 2
-	} else if (r >= REG_Q0 && r <= REG_Q31) || (r >= REG_V0 && r <= REG_V31) {
-		return 16
-	} else if r >= REG_V0_B0 && r <= REG_V31_B15 {
-		return 1
-	} else if r >= REG_V0_H0 && r <= REG_V31_H7 {
-		return 2
-	} else if r >= REG_V0_S0 && r <= REG_V31_S3 {
-		return 4
-	} else if r >= REG_V0_D0 && r <= REG_V31_D1 {
-		return 8
+	for _, s := range registerSizes {
+		if r >= s.first && r <= s.last {
+			return s.size
+		}
 	}
 	return 0
 }

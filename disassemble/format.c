@@ -524,7 +524,7 @@ uint32_t get_sme_tile(const InstructionOperand *operand, char *outBuffer, uint32
 uint32_t get_indexed_element(const InstructionOperand *operand, char *outBuffer, uint32_t outBufferSize)
 {
 	// make the "{, #<imm>}"
-	char optional_comma_and[32];
+	char optional_comma_and[32] = {0};
 	if(operand->immediate)
 		if(snprintf(optional_comma_and, 32, ", #%" PRIu64 "", operand->immediate) >= 32)
 			return FAILED_TO_DISASSEMBLE_OPERAND;

@@ -46,7 +46,8 @@ bool BFXPreferred(uint32_t sf, uint32_t uns, uint32_t imms, uint32_t immr)
 uint64_t rotate_right(uint64_t x, unsigned width, unsigned amount)
 {
 	amount = amount % width;
-	x = (x >> amount) | (x << (width - amount));
+	if (amount != 0)
+		x = (x >> amount) | (x << (width - amount));
 	x = (width < 64) ? x & (((uint64_t)1 << width) - 1) : x;
 	return x;
 }

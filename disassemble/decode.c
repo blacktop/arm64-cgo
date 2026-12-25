@@ -15,6 +15,7 @@ int aarch64_decompose(uint32_t instructionValue, Instruction* instr, uint64_t ad
 	ARCH_FEATURES_ENABLE_ALL(ctx.decode_features);
 	ARCH_FEATURES_ENABLE_ALL(ctx.pcode_features);
 	ctx.EDSCR_HDE = 1;
+	instr->insword = instructionValue;
 
 	/* Try Apple proprietary instructions first (if enabled) */
 	int rc = decode_apple_instruction(instructionValue, &ctx, instr);

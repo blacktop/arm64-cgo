@@ -61,6 +61,7 @@ func TestPOE2Instructions(t *testing.T) {
 			if instr.Disassembly != tt.want {
 				t.Errorf("Disassembly = %q, want %q", instr.Disassembly, tt.want)
 			}
+			assertRawRoundTrip(t, tt.opcode, instr)
 		})
 	}
 }
