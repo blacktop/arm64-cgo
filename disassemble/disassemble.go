@@ -5,6 +5,18 @@ package disassemble
 /*
 #cgo CFLAGS: -I${SRCDIR}
 
+// These functions use the pointers they are given only during the call: they
+// have no writable globals, Instruction holds no pointers, and nothing they
+// reach calls into Go. Recheck that before changing the C code behind them.
+#cgo noescape disassemble
+#cgo nocallback disassemble
+#cgo noescape decompose_disassemble
+#cgo nocallback decompose_disassemble
+#cgo noescape aarch64_decompose_zeroed
+#cgo nocallback aarch64_decompose_zeroed
+#cgo noescape aarch64_decompose_batch
+#cgo nocallback aarch64_decompose_batch
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -107,6 +119,18 @@ func checkBatchLen(n int) error {
 func decomposeError(instrValue uint32, rc returnCode) error {
 	return fmt.Errorf(
 		"failed to decompose instruction %#x: %s",
+		instrValue, rc.String(),
+	)
+}
+
+// decodeTextError describes a decompose_disassemble failure: rc is negative
+// if decoding failed and positive if formatting did.
+func decodeTextError(instrValue uint32, rc returnCode) error {
+	if rc < 0 {
+		return decomposeError(instrValue, rc)
+	}
+	return fmt.Errorf(
+		"failed to disassemble instruction %#x: %s",
 		instrValue, rc.String(),
 	)
 }
@@ -636,12 +660,14 @@ func (i *Instruction) MarshalJSON() ([]byte, error) {
 
 // GetOpCodeByteString returns the opcodes as a string of hex bytes
 func GetOpCodeByteString(opcode uint32) string {
-	op := new(bytes.Buffer)
-	err := binary.Write(op, binary.LittleEndian, opcode)
-	if err != nil {
-		return ""
+	const digits = "0123456789abcdef"
+	buf := [11]byte{2: ' ', 5: ' ', 8: ' '}
+	for i := 0; i < len(buf); i += 3 {
+		buf[i] = digits[opcode>>4&0xf]
+		buf[i+1] = digits[opcode&0xf]
+		opcode >>= 8
 	}
-	return fmt.Sprintf("% x", op.Bytes())
+	return string(buf[:])
 }
 
 // Disassemble disassembles an instruction
@@ -656,7 +682,13 @@ func Disassemble(addr uint64, instructionValue uint32, results *[1024]byte) (str
 		return "", fmt.Errorf("failed to disassemble instruction %#x: %s", instructionValue, returnCode(rc).String())
 	}
 
-	return C.GoString((*C.char)(unsafe.Pointer(results))), nil
+	return string(cText(results)), nil
+}
+
+// cText returns the NUL-terminated text C wrote to buf. Unlike C.GoString, it
+// does not make buf escape to the heap.
+func cText(buf *[1024]byte) []byte {
+	return buf[:bytes.IndexByte(buf[:], 0)]
 }
 
 // Decompose decomposes an instruction
@@ -669,19 +701,15 @@ func Decompose(addr uint64, instructionValue uint32, results *[1024]byte) (*Inst
 		&d.cInstr,
 		(*C.char)(unsafe.Pointer(results)),
 	)
-	if rc < 0 {
-		return nil, decomposeError(instructionValue, returnCode(rc))
-	}
-	if rc > 0 {
-		return nil, fmt.Errorf("failed to disassemble instruction %#x: %s",
-			instructionValue, returnCode(rc).String())
+	if returnCode(rc) != SUCCESS_OK {
+		return nil, decodeTextError(instructionValue, returnCode(rc))
 	}
 
 	var inst Inst
 	inst.Address = addr
 	fillInst(&d.cInstr, &inst)
 	i := inst.ToInstruction()
-	i.Disassembly = C.GoString((*C.char)(unsafe.Pointer(results)))
+	i.Disassembly = string(cText(results))
 	return i, nil
 }
 
@@ -898,6 +926,84 @@ func (d *Decoder) DecomposeInto(
 	return nil
 }
 
+// DecodeText decodes word once, in a single cgo crossing, and appends its
+// text to dst, returning the extended slice. If inst is not nil it receives
+// the decoded instruction. The results are those of DecomposeInto followed by
+// Inst.Disassemble. For a valid instruction it makes no heap allocations if dst
+// has enough spare capacity for the text.
+//
+// On error dst is returned unchanged with a newly allocated error that names
+// word and the reason. If word does not decode, inst is left untouched and the
+// error is the one DecomposeInto returns; if it decodes but has no text form,
+// inst is still filled in.
+func (d *Decoder) DecodeText(
+	dst []byte, addr uint64, word uint32, inst *Inst,
+) ([]byte, error) {
+	var buf [1024]byte
+	rc := returnCode(C.decompose_disassemble(
+		C.uint64_t(addr),
+		C.uint32_t(word),
+		&d.cInstr,
+		(*C.char)(unsafe.Pointer(&buf)),
+	))
+	if rc >= SUCCESS_OK && inst != nil {
+		inst.Address = addr
+		fillInst(&d.cInstr, inst)
+	}
+	if rc != SUCCESS_OK {
+		return dst, decodeTextError(word, rc)
+	}
+	return append(dst, cText(&buf)...), nil
+}
+
+// rangeChunkWords is how many instructions Range decodes per cgo crossing.
+const rangeChunkWords = 256
+
+// Range decodes code as contiguous little-endian instructions, the first at
+// address base, and calls fn for each in order until fn returns false. One to
+// three trailing bytes that do not form a whole instruction are ignored.
+//
+// Each inst and status is what DecomposeBatchStatus reports for that word: a
+// word that fails to decode has a status that is not OK and leaves only the
+// address in inst. The word itself is at code[inst.Address-base:].
+//
+// Range decodes in fixed-size chunks, so its memory use does not grow with
+// len(code), and the instructions after the one that stopped it may already
+// have been decoded. inst is reused: it is valid only until fn returns. fn may
+// use d.
+func (d *Decoder) Range(
+	base uint64, code []byte, fn func(inst *Inst, status DecodeStatus) bool,
+) {
+	var (
+		addrs  [rangeChunkWords]uint64
+		words  [rangeChunkWords]uint32
+		status [rangeChunkWords]DecodeStatus
+		inst   Inst
+	)
+	d.ensureBatch(min(len(code)/4, rangeChunkWords))
+	// Own the buffer while fn runs, so that fn can decode batches with d.
+	batch := d.batch
+	d.batch = nil
+	defer func() { d.batch = batch }()
+
+	for len(code) >= 4 {
+		n := min(len(code)/4, rangeChunkWords)
+		for i := range n {
+			addrs[i] = base + uint64(i)*4
+			words[i] = binary.LittleEndian.Uint32(code[i*4:])
+		}
+		decodeWords(addrs[:n], words[:n], batch, status[:n])
+		for i := range n {
+			setBatchInst(&inst, addrs[i], &batch[i], status[i])
+			if !fn(&inst, status[i]) {
+				return
+			}
+		}
+		base += uint64(n) * 4
+		code = code[n*4:]
+	}
+}
+
 // DecomposeBatch decodes multiple instructions with a single cgo
 // crossing. This convenience wrapper creates a short-lived Decoder.
 // addrs, words, and out must have the same length.
@@ -914,6 +1020,14 @@ func DecomposeBatch(
 // returns the number that decoded successfully. An instruction that
 // fails to decode leaves Inst{Address: addrs[i]} in out[i]. Use
 // DecomposeBatchStatus to learn which instructions failed and why.
+//
+// Memory grows with the batch: about 1.2 KB per word, or 300 times the size
+// of the code. That is 592 bytes for the caller's Inst, 584 for d's C-side
+// buffer, and 13 for the address, word, and status. d keeps its share, sized
+// for the largest batch it has decoded, until d itself is freed. The exception
+// is a batch decoded with d inside a Range callback: a C-side buffer allocated
+// for it is released when the outer Range returns and restores its own. Decode
+// long runs of code in chunks, or use Range, which does so.
 func (d *Decoder) DecomposeBatch(
 	addrs []uint64, words []uint32, out []Inst,
 ) (int, error) {
@@ -943,7 +1057,7 @@ func DecomposeBatchStatus(
 // instruction is attempted; it returns the number that decoded
 // successfully. A failed instruction leaves Inst{Address: addrs[i]} in
 // out[i], never a partial decode. addrs, words, out, and status must
-// have the same length.
+// have the same length. Its memory use is that of DecomposeBatch.
 func (d *Decoder) DecomposeBatchStatus(
 	addrs []uint64, words []uint32, out []Inst, status []DecodeStatus,
 ) (int, error) {
@@ -968,23 +1082,41 @@ func (d *Decoder) decomposeBatch(
 
 	d.ensureBatch(n)
 
+	decodeWords(addrs, words, d.batch, status)
+
+	decoded := 0
+	for idx := range n {
+		setBatchInst(&out[idx], addrs[idx], &d.batch[idx], status[idx])
+		if status[idx].OK() {
+			decoded++
+		}
+	}
+	return decoded, nil
+}
+
+// decodeWords decodes words into batch and status in one cgo crossing. words
+// must not be empty, and the other slices must be at least as long.
+func decodeWords(
+	addrs []uint64, words []uint32, batch []C.Instruction, status []DecodeStatus,
+) {
 	C.aarch64_decompose_batch(
 		(*C.uint32_t)(unsafe.Pointer(&words[0])),
 		(*C.uint64_t)(unsafe.Pointer(&addrs[0])),
-		&d.batch[0],
+		&batch[0],
 		(*C.int8_t)(unsafe.Pointer(&status[0])),
-		C.int(n),
+		C.int(len(words)),
 	)
+}
 
-	decoded := 0
-	for idx := 0; idx < n; idx++ {
-		if !status[idx].OK() {
-			out[idx] = Inst{Address: addrs[idx]}
-			continue
-		}
-		out[idx].Address = addrs[idx]
-		fillInst(&d.batch[idx], &out[idx])
-		decoded++
+// setBatchInst sets inst from one result of decodeWords. A failed decode
+// leaves only the address, never a partial decode.
+func setBatchInst(
+	inst *Inst, addr uint64, cInstr *C.Instruction, status DecodeStatus,
+) {
+	if !status.OK() {
+		*inst = Inst{Address: addr}
+		return
 	}
-	return decoded, nil
+	inst.Address = addr
+	fillInst(cInstr, inst)
 }

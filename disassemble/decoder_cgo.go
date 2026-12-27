@@ -21,6 +21,9 @@ var singleDecoders = sync.Pool{New: func() any { return new(Decoder) }}
 // The zero value is ready to use.
 type Decoder struct {
 	cInstr C.Instruction
+	// batch keeps 584 bytes per word of the largest batch, except that a buffer
+	// allocated inside a Range callback is released when the outer Range returns
+	// and restores its own.
 	batch  []C.Instruction
 	status []DecodeStatus
 }
